@@ -105,8 +105,9 @@ class BacktestEngine:
 
         # Simulation parameters
         self.initial_capital = 100000
-        self.commission = 0.001  # 0.1% per trade
-        self.slippage = 0.0005  # 0.05% slippage
+        # IBKR commission: Fixed $1.10 per trade (not percentage-based)
+        self.commission_fixed = 1.10  # $1.10 per trade for IBKR
+        self.slippage = 0.0001  # 0.01% slippage (1 cent per $100, realistic for liquid stocks)
 
     def run(
         self,
@@ -128,9 +129,20 @@ class BacktestEngine:
             BacktestResult object
         """
         # Filter data by date range
+        # Handle timezone-aware comparisons
         if start_date:
+            # If data.index is timezone-aware, make start_date timezone-aware too
+            if hasattr(data.index, 'tz') and data.index.tz is not None:
+                if start_date.tzinfo is None:
+                    import pytz
+                    start_date = pytz.timezone('US/Eastern').localize(start_date)
             data = data[data.index >= start_date]
         if end_date:
+            # If data.index is timezone-aware, make end_date timezone-aware too
+            if hasattr(data.index, 'tz') and data.index.tz is not None:
+                if end_date.tzinfo is None:
+                    import pytz
+                    end_date = pytz.timezone('US/Eastern').localize(end_date)
             data = data[data.index <= end_date]
 
         if data.empty:
@@ -193,12 +205,6 @@ class BacktestEngine:
             source="BacktestEngine"
         ))
 
-        logger.info(
-            f"Backtest complete: {result.pattern_name} - "
-            f"{'PASSED' if result.passed else 'FAILED'} "
-            f"({len(result.trades)} trades, {result.metrics.win_rate:.1%} win rate)"
-        )
-
         return result
 
     def _simulate(
@@ -221,13 +227,13 @@ class BacktestEngine:
         capital = self.initial_capital
         position: Optional[dict] = None
         equity_values = [capital]
+        self._trade_count = []  # Track trade count for logging
+        self._cumulative_pnl = 0  # Track cumulative P&L
 
-        logger.info(f"Starting backtest simulation for '{pattern.name}': {len(data)} bars, starting at bar 50")
+        logger.info(f"=== BACKTEST START: {pattern.name} | Capital: ${self.initial_capital:,.0f} ===")
 
         # Iterate through data
-        signals_checked = 0
         for i in range(50, len(data)):  # Start after warmup period
-            signals_checked += 1
             current_data = data.iloc[:i+1]
             current_bar = data.iloc[i]
             current_price = current_bar["close"]
@@ -235,18 +241,18 @@ class BacktestEngine:
 
             # Check exit conditions if in position
             if position:
-                exit_signal = self._check_exit(
+                exit_signal, exit_price = self._check_exit(
                     position=position,
-                    current_price=current_price,
+                    current_bar=current_bar,
                     current_bar_idx=i,
                     pattern=pattern,
                 )
 
                 if exit_signal:
-                    # Execute exit
+                    # Execute exit at the actual trigger price (SL or PT level)
                     pnl = self._execute_exit(
                         position=position,
-                        exit_price=current_price,
+                        exit_price=exit_price,
                         exit_time=current_time,
                         exit_reason=exit_signal,
                     )
@@ -272,6 +278,7 @@ class BacktestEngine:
                             entry_bar_idx=i,
                             capital=capital,
                         )
+                        self._trade_count.append(1)  # Track trade count
                         break  # Only one position at a time
 
             # Update equity curve
@@ -297,7 +304,7 @@ class BacktestEngine:
         result.final_capital = capital
         result.equity_curve = np.array(equity_values)
 
-        logger.info(f"Backtest simulation complete: checked {signals_checked} bars, generated {len(result.trades)} trades")
+        logger.info(f"=== BACKTEST END: {len(result.trades)} trades | Final P&L: ${self._cumulative_pnl:+.2f} ===")
 
         return result
 
@@ -318,21 +325,36 @@ class BacktestEngine:
             adjusted_price = entry_price * (1 - self.slippage)
             direction = "short"
 
-        # Calculate position size (simplified for backtest)
-        risk_per_trade = capital * 0.01  # 1% risk
-        if signal.stop_loss:
-            risk_per_share = abs(adjusted_price - signal.stop_loss)
-            if risk_per_share > 0:
-                size = int(risk_per_trade / risk_per_share)
+        # Adjust SL and TP based on the slippage-adjusted entry price
+        # Maintain the same distances from the new entry price
+        if signal.stop_loss is not None:
+            sl_distance = abs(entry_price - signal.stop_loss)
+            if direction == "long":
+                adjusted_stop_loss = adjusted_price - sl_distance
             else:
-                size = int((capital * self.config.trading.max_position_size) / adjusted_price)
+                adjusted_stop_loss = adjusted_price + sl_distance
         else:
-            size = int((capital * self.config.trading.max_position_size) / adjusted_price)
+            adjusted_stop_loss = None
 
-        size = max(1, size)
+        if signal.take_profit is not None:
+            tp_distance = abs(signal.take_profit - entry_price)
+            if direction == "long":
+                adjusted_take_profit = adjusted_price + tp_distance
+            else:
+                adjusted_take_profit = adjusted_price - tp_distance
+        else:
+            adjusted_take_profit = None
 
-        # Apply commission
-        commission = adjusted_price * size * self.commission
+        # Fixed position size of 100 shares
+        size = 100
+
+        # Apply commission (fixed $1.10 per trade for IBKR)
+        commission = self.commission_fixed
+
+        # Log trade entry
+        if adjusted_stop_loss and adjusted_take_profit:
+            trade_num = len(getattr(self, '_trade_count', [])) + 1
+            logger.info(f"[ENTRY #{trade_num}] ${adjusted_price:.2f} | SL=${adjusted_stop_loss:.2f} | TP=${adjusted_take_profit:.2f}")
 
         return {
             "id": str(uuid.uuid4()),
@@ -341,8 +363,8 @@ class BacktestEngine:
             "entry_time": entry_time,
             "entry_bar_idx": entry_bar_idx,
             "size": size,
-            "stop_loss": signal.stop_loss,
-            "take_profit": signal.take_profit,
+            "stop_loss": adjusted_stop_loss,
+            "take_profit": adjusted_take_profit,
             "commission_entry": commission,
             "pattern_id": signal.pattern_match.pattern_id if signal.pattern_match else None,
             "confidence": signal.confidence,
@@ -368,9 +390,16 @@ class BacktestEngine:
             adjusted_exit = exit_price * (1 + self.slippage)
             pnl = (entry_price - adjusted_exit) * size
 
-        # Apply commission
-        commission = adjusted_exit * size * self.commission
+        # Apply commission (fixed $1.10 per trade for IBKR)
+        commission = self.commission_fixed
         pnl -= commission + position.get("commission_entry", 0)
+
+        # Update cumulative P&L
+        self._cumulative_pnl += pnl
+        trade_num = len(self._trade_count)
+
+        # Log trade exit
+        logger.info(f"[CLOSE #{trade_num}] ${adjusted_exit:.2f} | {exit_reason} | P&L=${pnl:+.2f} | Total=${self._cumulative_pnl:+.2f}")
 
         # Update position
         position["exit_price"] = adjusted_exit
@@ -390,38 +419,82 @@ class BacktestEngine:
     def _check_exit(
         self,
         position: dict[str, Any],
-        current_price: float,
+        current_bar: pd.Series,
         current_bar_idx: int,
         pattern: PatternDefinition,
-    ) -> Optional[str]:
-        """Check if exit conditions are met."""
+    ) -> tuple[Optional[str], float]:
+        """
+        Check if exit conditions are met using OHLC heuristic.
+
+        OHLC heuristic for intrabar price path:
+        - Bullish bar (close > open): Open → Low → High → Close
+        - Bearish bar (close < open): Open → High → Low → Close
+
+        Returns:
+            Tuple of (exit_reason, exit_price) or (None, close_price)
+        """
         direction = position["direction"]
         stop_loss = position.get("stop_loss")
         take_profit = position.get("take_profit")
         entry_bar_idx = position.get("entry_bar_idx", 0)
 
-        # Check stop loss
-        if stop_loss:
-            if direction == "long" and current_price <= stop_loss:
-                return "stop_loss"
-            elif direction == "short" and current_price >= stop_loss:
-                return "stop_loss"
+        bar_open = current_bar["open"]
+        bar_high = current_bar["high"]
+        bar_low = current_bar["low"]
+        bar_close = current_bar["close"]
 
-        # Check take profit
-        if take_profit:
-            if direction == "long" and current_price >= take_profit:
-                return "take_profit"
-            elif direction == "short" and current_price <= take_profit:
-                return "take_profit"
+        # Determine if SL or PT was hit
+        sl_hit = False
+        pt_hit = False
+
+        if direction == "long":
+            if stop_loss and bar_low <= stop_loss:
+                sl_hit = True
+            if take_profit and bar_high >= take_profit:
+                pt_hit = True
+        else:  # short
+            if stop_loss and bar_high >= stop_loss:
+                sl_hit = True
+            if take_profit and bar_low <= take_profit:
+                pt_hit = True
+
+        # If both hit on same bar, use OHLC heuristic to determine order
+        if sl_hit and pt_hit:
+            is_bullish = bar_close > bar_open
+
+            if direction == "long":
+                # Bullish bar: Low hit first → SL checked first
+                # Bearish bar: High hit first → PT checked first
+                if is_bullish:
+                    # Price went to low first, so SL triggers
+                    return "stop_loss", stop_loss
+                else:
+                    # Price went to high first, so PT triggers
+                    return "take_profit", take_profit
+            else:  # short
+                # Bullish bar: Low hit first → PT checked first (for short)
+                # Bearish bar: High hit first → SL checked first (for short)
+                if is_bullish:
+                    # Price went to low first, so PT triggers (short profits on down)
+                    return "take_profit", take_profit
+                else:
+                    # Price went to high first, so SL triggers (short stops on up)
+                    return "stop_loss", stop_loss
+
+        # Only one hit (or neither)
+        if sl_hit:
+            return "stop_loss", stop_loss
+        if pt_hit:
+            return "take_profit", take_profit
 
         # Check time-based exit
         time_exit = pattern.exit.get("time_exit", {})
         if time_exit.get("enabled", False):
             max_bars = time_exit.get("bars", 60)
             if current_bar_idx - entry_bar_idx >= max_bars:
-                return "time_exit"
+                return "time_exit", bar_close
 
-        return None
+        return None, bar_close
 
     def _calculate_unrealized_pnl(
         self,

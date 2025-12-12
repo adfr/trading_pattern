@@ -169,7 +169,8 @@ def generate(
 
 @cli.command()
 @click.option("--pattern-id", "-p", help="Specific pattern ID to backtest")
-@click.option("--all", "backtest_all", is_flag=True, help="Backtest all pending patterns")
+@click.option("--all", "backtest_all", is_flag=True, help="Backtest all patterns")
+@click.option("--status", type=click.Choice(["pending", "failed", "backtested", "all"]), default="pending", help="Status filter for --all (default: pending)")
 @click.option("--start", type=click.DateTime(), help="Start date")
 @click.option("--end", type=click.DateTime(), help="End date")
 @click.option("--walk-forward", is_flag=True, help="Run walk-forward optimization")
@@ -178,6 +179,7 @@ def backtest(
     ctx: click.Context,
     pattern_id: Optional[str],
     backtest_all: bool,
+    status: str,
     start: Optional[datetime],
     end: Optional[datetime],
     walk_forward: bool,
@@ -185,6 +187,19 @@ def backtest(
     """Backtest trading patterns using IBKR data.
 
     Uses same data source as live trading to ensure consistency.
+
+    Examples:
+        Backtest all pending patterns:
+            python -m src.cli backtest --all
+
+        Backtest all failed patterns:
+            python -m src.cli backtest --all --status failed
+
+        Backtest everything:
+            python -m src.cli backtest --all --status all
+
+        Backtest specific pattern:
+            python -m src.cli backtest -p <pattern_id>
     """
     config = get_config(ctx.obj.get("config_path"))
     setup_logger("trading", config.logging.level, config.logging.file)
@@ -199,10 +214,16 @@ def backtest(
             return
         patterns = [pattern]
     elif backtest_all:
-        patterns = database.get_patterns(status="pending")
+        if status == "all":
+            patterns = database.get_patterns()
+        else:
+            patterns = database.get_patterns(status=status)
+
         if not patterns:
-            console.print("[yellow]No pending patterns to backtest[/yellow]")
+            console.print(f"[yellow]No patterns with status '{status}' to backtest[/yellow]")
             return
+
+        console.print(f"[dim]Found {len(patterns)} pattern(s) with status: {status}[/dim]")
     else:
         console.print("[red]Specify --pattern-id or --all[/red]")
         return
@@ -229,8 +250,9 @@ def backtest(
         results_table.add_column("Pattern", style="cyan")
         results_table.add_column("Trades", justify="right")
         results_table.add_column("Win Rate", justify="right")
+        results_table.add_column("PnL", justify="right")
+        results_table.add_column("PnL/Trade", justify="right")
         results_table.add_column("Profit Factor", justify="right")
-        results_table.add_column("Sharpe", justify="right")
         results_table.add_column("Max DD", justify="right")
         results_table.add_column("Result", justify="center")
 
@@ -278,19 +300,23 @@ def backtest(
 
             # Add to results table
             if metrics:
+                total_pnl = metrics.gross_profit + metrics.gross_loss
+                pnl_per_trade = total_pnl / metrics.total_trades if metrics.total_trades > 0 else 0
+                pnl_color = "green" if total_pnl >= 0 else "red"
                 results_table.add_row(
                     pattern["name"][:30],
                     str(metrics.total_trades),
                     f"{metrics.win_rate:.1%}",
+                    f"[{pnl_color}]${total_pnl:+,.0f}[/{pnl_color}]",
+                    f"[{pnl_color}]${pnl_per_trade:+,.2f}[/{pnl_color}]",
                     f"{metrics.profit_factor:.2f}",
-                    f"{metrics.sharpe_ratio:.2f}",
                     f"{metrics.max_drawdown:.1%}",
                     "[green]PASS[/green]" if passed else "[red]FAIL[/red]",
                 )
             else:
                 results_table.add_row(
                     pattern["name"][:30],
-                    "0", "N/A", "N/A", "N/A", "N/A",
+                    "0", "N/A", "N/A", "N/A", "N/A", "N/A",
                     "[red]FAIL[/red]",
                 )
 

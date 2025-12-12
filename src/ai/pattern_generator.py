@@ -47,6 +47,11 @@ class PatternGenerator:
         self.database = database
         self.event_bus = event_bus or get_event_bus()
 
+        # Get available indicators from PatternMatcher
+        from ..strategy.pattern import PatternMatcher
+        temp_matcher = PatternMatcher()
+        self.available_indicators = list(temp_matcher._indicator_funcs.keys())
+
     def generate_pattern(
         self,
         symbol: str,
@@ -72,6 +77,9 @@ class PatternGenerator:
         volume_profile = self._create_volume_profile(market_data)
         market_regime = self._determine_market_regime(market_data)
 
+        # Prepare indicator list with descriptions
+        indicator_list = self._format_indicator_list()
+
         # Generate pattern using Claude
         prompt = PromptTemplates.GENERATE_PATTERN.format(
             symbol=symbol,
@@ -81,6 +89,7 @@ class PatternGenerator:
             volume_profile=volume_profile,
             market_regime=market_regime,
             additional_context=additional_context or "None provided",
+            available_indicators=indicator_list,
         )
 
         try:
@@ -88,6 +97,7 @@ class PatternGenerator:
                 prompt=prompt,
                 system_prompt=PromptTemplates.SYSTEM_PROMPT,
                 temperature=0.7,
+                max_tokens=16384,  # 16k tokens
             )
 
             # Add metadata
@@ -97,6 +107,33 @@ class PatternGenerator:
             pattern["created_at"] = datetime.now().isoformat()
             pattern["created_by"] = "ai"
             pattern["status"] = "pending"
+
+            # Add default entry rules if missing
+            if "entry" not in pattern:
+                logger.warning("Pattern missing entry rules, adding defaults")
+                pattern["entry"] = {
+                    "signal": "Pattern conditions met",
+                    "order_type": "market"
+                }
+            elif "signal" not in pattern["entry"]:
+                pattern["entry"]["signal"] = "Pattern conditions met"
+
+            # Add default exit rules if missing
+            if "exit" not in pattern:
+                logger.warning("Pattern missing exit rules, adding defaults")
+                pattern["exit"] = {
+                    "stop_loss": {"type": "atr", "value": 1.5},
+                    "take_profit": {"type": "atr", "value": 2.5},
+                    "time_exit": {"enabled": True, "bars": 60}
+                }
+            else:
+                # Ensure exit has required sub-fields
+                if "stop_loss" not in pattern["exit"]:
+                    pattern["exit"]["stop_loss"] = {"type": "atr", "value": 1.5}
+                if "take_profit" not in pattern["exit"]:
+                    pattern["exit"]["take_profit"] = {"type": "atr", "value": 2.5}
+                if "time_exit" not in pattern["exit"]:
+                    pattern["exit"]["time_exit"] = {"enabled": True, "bars": 60}
 
             # Validate pattern structure
             self._validate_pattern(pattern)
@@ -380,8 +417,49 @@ class PatternGenerator:
         else:
             return "ranging"
 
+    def _format_indicator_list(self) -> str:
+        """Format available indicators for the AI prompt."""
+        # Group indicators by category
+        basic = ["open", "high", "low", "close", "price", "volume"]
+        moving_avg = ["sma_<period>", "ema_<period>"]
+        momentum = ["rsi_<period>", "macd", "macd_signal", "macd_hist"]
+        volatility = ["atr_<period>", "bbands_upper_<period>", "bbands_middle_<period>", "bbands_lower_<period>"]
+        volume_ind = ["volume_sma_<period>", "volume_ratio_<period>"]
+        custom = ["bar_range_pct", "price_position_in_range_<period>", "atr_ratio_<period>", "period_low_<period>", "period_high_<period>"]
+
+        indicator_list = f"""
+Basic Price/Volume:
+  {", ".join(basic)}
+
+Moving Averages (specify period):
+  {", ".join(moving_avg)}
+  Example: sma_20, ema_50
+
+Momentum Indicators:
+  {", ".join(momentum)}
+  Example: rsi_14
+
+Volatility Indicators:
+  {", ".join(volatility)}
+  Example: atr_14, bbands_upper_20
+
+Volume Indicators:
+  {", ".join(volume_ind)}
+  Example: volume_sma_20, volume_ratio_20
+
+Custom Indicators:
+  {", ".join(custom)}
+  - bar_range_pct: (high-low)/close as percentage
+  - price_position_in_range_<period>: where price is in period range (0-1)
+  - atr_ratio_<period>: current ATR / average ATR
+  - period_low_<period>, period_high_<period>: period extremes
+
+Note: For indicators with <period>, specify the number (e.g., rsi_14, sma_20)
+"""
+        return indicator_list.strip()
+
     def _validate_pattern(self, pattern: dict[str, Any]) -> None:
-        """Validate pattern structure."""
+        """Validate pattern structure and indicators."""
         required_fields = ["name", "detection", "entry", "exit"]
 
         for field in required_fields:
@@ -392,6 +470,21 @@ class PatternGenerator:
         detection = pattern["detection"]
         if "conditions" not in detection:
             raise ValueError("Pattern detection missing conditions")
+
+        # Validate indicators in conditions
+        unsupported_indicators = []
+        for condition in detection.get("conditions", []):
+            indicator = condition.get("indicator", "")
+            base_indicator = indicator.split("_")[0]
+
+            # Check if it's a supported indicator
+            if indicator not in self.available_indicators and base_indicator not in self.available_indicators:
+                unsupported_indicators.append(indicator)
+
+        if unsupported_indicators:
+            logger.warning(f"Pattern uses unsupported indicators: {unsupported_indicators}")
+            logger.warning(f"Available indicators: {self.available_indicators}")
+            # Don't fail, just warn - the AI might create new useful indicators
 
         # Validate entry
         entry = pattern["entry"]

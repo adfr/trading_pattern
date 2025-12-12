@@ -259,6 +259,11 @@ class SignalGenerator:
         else:  # fixed
             tp_distance = tp_value
 
+        # Debug logging (use debug level to reduce noise)
+        logger.debug(f"Exit calc: ATR={atr:.4f}, price={current_price:.2f}, "
+                    f"SL={sl_type}:{sl_value} → dist={sl_distance:.4f}, "
+                    f"TP={tp_type}:{tp_value} → dist={tp_distance:.4f}")
+
         # Apply direction
         if signal_type in (SignalType.LONG_ENTRY,):
             stop_loss = current_price - sl_distance
@@ -267,12 +272,16 @@ class SignalGenerator:
             stop_loss = current_price + sl_distance
             take_profit = current_price - tp_distance
 
+        logger.debug(f"Final levels: SL={stop_loss:.4f}, TP={take_profit:.4f}")
+
         return stop_loss, take_profit
 
     def _calculate_atr(self, df: pd.DataFrame, period: int = 14) -> float:
         """Calculate current ATR."""
         if len(df) < period:
-            return df["close"].iloc[-1] * 0.02  # Default 2%
+            default_atr = df["close"].iloc[-1] * 0.02
+            logger.debug(f"ATR calc: Using default (insufficient data): {default_atr:.4f}")
+            return default_atr
 
         high_low = df["high"] - df["low"]
         high_close = abs(df["high"] - df["close"].shift(1))
@@ -281,7 +290,13 @@ class SignalGenerator:
         tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
         atr = tr.rolling(period).mean().iloc[-1]
 
-        return atr if not np.isnan(atr) else df["close"].iloc[-1] * 0.02
+        if np.isnan(atr):
+            default_atr = df["close"].iloc[-1] * 0.02
+            logger.debug(f"ATR calc: NaN detected, using default: {default_atr:.4f}")
+            return default_atr
+
+        logger.debug(f"ATR calc: Computed ATR={atr:.4f} from {len(df)} bars, last price={df['close'].iloc[-1]:.2f}")
+        return atr
 
     def check_exit_conditions(
         self,

@@ -93,6 +93,21 @@ class PatternMatcher:
             "close": lambda df, p: df["close"].values,
             "open": lambda df, p: df["open"].values,
             "volume": lambda df, p: df["volume"].values,
+            "price": lambda df, p: df["close"].values,  # Alias for close
+            "current_price": lambda df, p: df["close"].values,  # Alias for close
+            # Custom indicators
+            "avg_volume": self._calc_volume_sma,  # Alias for volume_sma
+            "volume_ratio": self._calc_volume_ratio,
+            "bar_range_pct": self._calc_bar_range_pct,
+            "price_position_in_range": self._calc_price_position_in_range,
+            "atr_ratio": self._calc_atr_ratio,
+            "period_low": self._calc_period_low,
+            "period_high": self._calc_period_high,
+            "inverted_fvg_present": self._calc_inverted_fvg_present,
+            "fvg_inverted": self._calc_inverted_fvg_present,  # Alias
+            "distance_from_period_mean": self._calc_distance_from_period_mean,
+            "atr_normalized_range": self._calc_atr_normalized_range,
+            "price_distance_from_range_midpoint": self._calc_price_distance_from_range_midpoint,
         }
 
     def add_pattern(self, pattern: PatternDefinition) -> None:
@@ -108,7 +123,14 @@ class PatternMatcher:
 
     def load_pattern_from_dict(self, data: dict[str, Any]) -> PatternDefinition:
         """Load pattern from dictionary and add to matcher."""
-        pattern = PatternDefinition.from_dict(data)
+        # Handle patterns from database where definition is nested
+        if "definition" in data and isinstance(data["definition"], dict):
+            # Merge definition into top level for from_dict
+            pattern_data = {**data["definition"], **{k: v for k, v in data.items() if k != "definition"}}
+        else:
+            pattern_data = data
+
+        pattern = PatternDefinition.from_dict(pattern_data)
         self.add_pattern(pattern)
         return pattern
 
@@ -207,21 +229,33 @@ class PatternMatcher:
         indicators_used = {}
         failed_conditions = []
 
+        # Log sample check at bar 100 (disabled for clean logs)
+        log_sample = False  # (bar_idx == 100)
+
         logger.debug(f"Checking pattern '{pattern.name}' at bar {bar_idx}")
 
         for i, condition in enumerate(pattern.conditions):
             try:
-                result = self._evaluate_condition(df, condition, bar_idx)
+                result = self._evaluate_condition(df, condition, bar_idx, log_sample=log_sample)
                 if result:
                     conditions_met += 1
                     logger.debug(f"  ✓ Condition {i+1}/{len(pattern.conditions)} PASSED: {condition}")
+                    if log_sample:
+                        logger.info(f"  Sample: ✓ Condition {i+1} PASSED: {condition}")
                 else:
                     failed_conditions.append((i+1, condition))
                     logger.debug(f"  ✗ Condition {i+1}/{len(pattern.conditions)} FAILED: {condition}")
+                    if log_sample:
+                        logger.info(f"  Sample: ✗ Condition {i+1} FAILED: {condition}")
             except Exception as e:
                 logger.debug(f"  ✗ Condition {i+1}/{len(pattern.conditions)} ERROR: {e}")
+                if log_sample:
+                    logger.info(f"  Sample: ✗ Condition {i+1} ERROR: {e}")
                 failed_conditions.append((i+1, condition))
                 continue
+
+        if log_sample:
+            logger.info(f"Sample: Pattern '{pattern.name}': {conditions_met}/{len(pattern.conditions)} conditions met (need {pattern.min_conditions_met})")
 
         logger.debug(f"Pattern '{pattern.name}': {conditions_met}/{len(pattern.conditions)} conditions met (need {pattern.min_conditions_met})")
 
@@ -257,6 +291,7 @@ class PatternMatcher:
         df: pd.DataFrame,
         condition: dict[str, Any],
         bar_idx: int,
+        log_sample: bool = False,
     ) -> bool:
         """Evaluate a single condition."""
         indicator = condition.get("indicator", "")
@@ -268,16 +303,28 @@ class PatternMatcher:
         left_value = self._get_indicator_value(df, indicator, bar_idx - lookback)
 
         if left_value is None or np.isnan(left_value):
-            logger.debug(f"    Indicator '{indicator}' returned None/NaN at bar {bar_idx - lookback}")
+            msg = f"    Indicator '{indicator}' returned None/NaN at bar {bar_idx - lookback}"
+            logger.debug(msg)
+            if log_sample:
+                logger.info(f"  Sample: {msg}")
             return False
 
         # Get comparison value
         if isinstance(value, str):
-            # Value is another indicator
-            right_value = self._get_indicator_value(df, value, bar_idx - lookback)
-            if right_value is None or np.isnan(right_value):
-                logger.debug(f"    Comparison indicator '{value}' returned None/NaN at bar {bar_idx - lookback}")
-                return False
+            # Handle special string values
+            if value.lower() in ["true", "yes", "1"]:
+                right_value = 1.0
+            elif value.lower() in ["false", "no", "0"]:
+                right_value = 0.0
+            else:
+                # Try to parse computed expressions
+                right_value = self._parse_computed_value(df, value, bar_idx - lookback)
+                if right_value is None:
+                    # Fall back to treating it as an indicator
+                    right_value = self._get_indicator_value(df, value, bar_idx - lookback)
+                    if right_value is None or np.isnan(right_value):
+                        logger.debug(f"    Comparison indicator '{value}' returned None/NaN at bar {bar_idx - lookback}")
+                        return False
         else:
             right_value = float(value)
 
@@ -314,8 +361,79 @@ class PatternMatcher:
             logger.debug(f"    {indicator}: prev={prev_left:.4f}, curr={left_value:.4f} crosses_below {value_str}? {result}")
             return result
 
-        logger.debug(f"    {indicator}={left_value:.4f} {operator} {value_str}? {result}")
+        msg = f"    {indicator}={left_value:.4f} {operator} {value_str}? {result}"
+        logger.debug(msg)
+        if log_sample:
+            logger.info(f"  Sample: {msg}")
         return result
+
+    def _parse_computed_value(
+        self,
+        df: pd.DataFrame,
+        expression: str,
+        bar_idx: int,
+    ) -> Optional[float]:
+        """
+        Parse and evaluate computed value expressions.
+
+        Handles patterns like:
+        - 'period_high_minus_0.5_percent' -> period_high * 0.995
+        - 'avg_volume_times_2.0' -> avg_volume * 2.0
+        - 'period_low + (0.15 * atr)' -> direct evaluation
+        """
+        import re
+
+        # Pattern: indicator_times_N.N or indicator_times_N
+        match = re.match(r'^(.+)_times_(\d+\.?\d*)$', expression)
+        if match:
+            indicator_name = match.group(1)
+            multiplier = float(match.group(2))
+            base_value = self._get_indicator_value(df, indicator_name, bar_idx)
+            if base_value is not None and not np.isnan(base_value):
+                return base_value * multiplier
+
+        # Pattern: indicator_minus_N.N_percent or indicator_plus_N.N_percent
+        match = re.match(r'^(.+)_(minus|plus)_(\d+\.?\d*)_percent$', expression)
+        if match:
+            indicator_name = match.group(1)
+            operation = match.group(2)
+            percent = float(match.group(3))
+            base_value = self._get_indicator_value(df, indicator_name, bar_idx)
+            if base_value is not None and not np.isnan(base_value):
+                if operation == "minus":
+                    return base_value * (1 - percent / 100)
+                else:  # plus
+                    return base_value * (1 + percent / 100)
+
+        # Try to evaluate simple mathematical expressions using safe eval
+        # Only allow basic operations with known indicators
+        try:
+            # Replace indicator names with their values
+            expr_copy = expression
+            # Find all potential indicator names (alphanumeric + underscores)
+            indicators_in_expr = re.findall(r'[a-zA-Z_][a-zA-Z0-9_]*(?:_\d+)?', expression)
+
+            replacements = {}
+            for indicator in indicators_in_expr:
+                value = self._get_indicator_value(df, indicator, bar_idx)
+                if value is not None and not np.isnan(value):
+                    replacements[indicator] = value
+                else:
+                    # If any indicator is None/NaN, can't evaluate
+                    return None
+
+            # Replace indicators with their values in the expression
+            for indicator, value in replacements.items():
+                expr_copy = expr_copy.replace(indicator, str(value))
+
+            # Safely evaluate the expression (only allows basic math)
+            # Use a restricted namespace for safety
+            safe_dict = {"__builtins__": {}}
+            result = eval(expr_copy, safe_dict)
+            return float(result)
+        except Exception:
+            # If parsing fails, return None
+            return None
 
     def _get_indicator_value(
         self,
@@ -327,24 +445,47 @@ class PatternMatcher:
         if bar_idx < 0 or bar_idx >= len(df):
             return None
 
-        # Parse indicator name and period
-        parts = indicator.split("_")
-        base_name = parts[0].lower()
-        period = int(parts[-1]) if len(parts) > 1 and parts[-1].isdigit() else 14
-
-        # Check cache
+        # Check cache first
         cache_key = f"{indicator}_{len(df)}"
         if cache_key in self._indicator_cache:
             values = self._indicator_cache[cache_key]
             if bar_idx < len(values):
                 return values[bar_idx]
 
-        # Calculate indicator
-        if base_name in self._indicator_funcs:
-            values = self._indicator_funcs[base_name](df, period)
+        # Check if full indicator name exists (handles multi-word indicators)
+        if indicator in self._indicator_funcs:
+            # Extract period from condition lookback if needed, default to 14
+            period = 14
+            parts = indicator.split("_")
+            if len(parts) > 1 and parts[-1].isdigit():
+                period = int(parts[-1])
+
+            values = self._indicator_funcs[indicator](df, period)
             self._indicator_cache[cache_key] = values
             if bar_idx < len(values):
                 return values[bar_idx]
+
+        # Parse indicator name and period for parameterized indicators (e.g., sma_20, rsi_14)
+        parts = indicator.split("_")
+        if len(parts) >= 2:
+            # Try to extract period from end
+            period = 14
+            base_name = parts[0].lower()
+
+            if parts[-1].isdigit():
+                period = int(parts[-1])
+                # For multi-part base names (e.g., volume_ratio_20 -> volume_ratio)
+                if len(parts) > 2:
+                    base_name = "_".join(parts[:-1])
+            else:
+                # No period specified, use full name
+                base_name = indicator
+
+            if base_name in self._indicator_funcs:
+                values = self._indicator_funcs[base_name](df, period)
+                self._indicator_cache[cache_key] = values
+                if bar_idx < len(values):
+                    return values[bar_idx]
 
         # Try direct column access
         if indicator in df.columns:
@@ -365,7 +506,25 @@ class PatternMatcher:
         # Volume filter
         if "volume_min" in filters:
             vol = df["volume"].iloc[bar_idx]
-            if vol < filters["volume_min"]:
+            vol_min_value = filters["volume_min"]
+
+            # Handle computed expressions (e.g., "1.3 * avg_volume")
+            if isinstance(vol_min_value, str):
+                # Try to parse as computed expression
+                parsed_value = self._parse_computed_value(df, vol_min_value, bar_idx)
+                if parsed_value is not None:
+                    vol_min = parsed_value
+                else:
+                    # Try simple float conversion
+                    try:
+                        vol_min = float(vol_min_value)
+                    except ValueError:
+                        logger.debug(f"Could not parse volume_min filter: {vol_min_value}")
+                        return True  # Don't fail filter if can't parse
+            else:
+                vol_min = vol_min_value
+
+            if vol < vol_min:
                 return False
 
         # Volatility filter
@@ -374,9 +533,12 @@ class PatternMatcher:
             if bar_idx < len(atr):
                 current_atr = atr[bar_idx]
                 vol_range = filters["volatility_range"]
-                if current_atr < vol_range.get("min", 0):
+                # Convert string values to float
+                vol_min = float(vol_range.get("min", 0)) if isinstance(vol_range.get("min"), str) else vol_range.get("min", 0)
+                vol_max = float(vol_range.get("max", float("inf"))) if isinstance(vol_range.get("max"), str) else vol_range.get("max", float("inf"))
+                if current_atr < vol_min:
                     return False
-                if current_atr > vol_range.get("max", float("inf")):
+                if current_atr > vol_max:
                     return False
 
         # Time filter
@@ -452,3 +614,118 @@ class PatternMatcher:
     def _calc_volume_sma(self, df: pd.DataFrame, period: int = 20) -> np.ndarray:
         """Calculate Volume SMA."""
         return df["volume"].rolling(period).mean().values
+
+    def _calc_volume_ratio(self, df: pd.DataFrame, period: int = 20) -> np.ndarray:
+        """Calculate volume ratio: current volume / average volume."""
+        avg_volume = df["volume"].rolling(period).mean()
+        ratio = df["volume"] / avg_volume
+        return ratio.values
+
+    def _calc_bar_range_pct(self, df: pd.DataFrame, period: int = 1) -> np.ndarray:
+        """Calculate bar range as percentage of close price."""
+        bar_range = df["high"] - df["low"]
+        range_pct = (bar_range / df["close"]) * 100
+        return range_pct.values
+
+    def _calc_price_position_in_range(self, df: pd.DataFrame, period: int = 20) -> np.ndarray:
+        """Calculate where price is positioned in the period range (0-1)."""
+        period_high = df["high"].rolling(period).max()
+        period_low = df["low"].rolling(period).min()
+        price_range = period_high - period_low
+
+        # Avoid division by zero
+        position = np.where(
+            price_range > 0,
+            (df["close"] - period_low) / price_range,
+            0.5
+        )
+        return position
+
+    def _calc_atr_ratio(self, df: pd.DataFrame, period: int = 14) -> np.ndarray:
+        """Calculate ATR ratio: current ATR / average ATR."""
+        atr = self._calc_atr(df, period)
+        avg_atr = pd.Series(atr).rolling(period).mean()
+        ratio = atr / avg_atr
+        return ratio.values
+
+    def _calc_period_low(self, df: pd.DataFrame, period: int = 20) -> np.ndarray:
+        """Calculate period low."""
+        return df["low"].rolling(period).min().values
+
+    def _calc_period_high(self, df: pd.DataFrame, period: int = 20) -> np.ndarray:
+        """Calculate period high."""
+        return df["high"].rolling(period).max().values
+
+    def _calc_inverted_fvg_present(self, df: pd.DataFrame, lookback: int = 5) -> np.ndarray:
+        """
+        Detect inverted Fair Value Gaps (bullish FVG).
+
+        An inverted/bullish FVG occurs when:
+        - bar[i-2].low > bar[i].high
+        This creates a gap where bar[i-1] didn't fill the space.
+
+        Returns 1.0 if FVG present in lookback period, 0.0 otherwise.
+        """
+        result = np.zeros(len(df))
+
+        for i in range(2, len(df)):
+            # Check if there's a bullish FVG at this bar
+            if i >= 2:
+                # Bullish FVG: previous low is above current high (gap up)
+                if df["low"].iloc[i-2] > df["high"].iloc[i]:
+                    # Mark this bar and next 'lookback' bars as having FVG
+                    end_idx = min(i + lookback, len(df))
+                    result[i:end_idx] = 1.0
+
+        return result
+
+    def _calc_distance_from_period_mean(self, df: pd.DataFrame, period: int = 20) -> np.ndarray:
+        """
+        Calculate distance from period mean as percentage.
+
+        Returns: (current_price - period_mean) / period_mean
+        Negative values mean price is below mean.
+        """
+        period_mean = df["close"].rolling(period).mean()
+        distance = (df["close"] - period_mean) / period_mean
+        return distance.values
+
+    def _calc_atr_normalized_range(self, df: pd.DataFrame, atr_period: int = 14) -> np.ndarray:
+        """
+        Calculate current bar range normalized by ATR.
+
+        Returns: (high - low) / ATR
+        Shows if current bar range is larger/smaller than typical volatility.
+        """
+        bar_range = df["high"] - df["low"]
+        atr = self._calc_atr(df, atr_period)
+
+        # Avoid division by zero
+        normalized = np.where(
+            atr > 0,
+            bar_range / atr,
+            0
+        )
+        return normalized
+
+    def _calc_price_distance_from_range_midpoint(self, df: pd.DataFrame, period: int = 20) -> np.ndarray:
+        """
+        Calculate price distance from range midpoint as percentage.
+
+        Returns: (price - midpoint) / range_size
+        - Positive: price above midpoint
+        - Negative: price below midpoint
+        - Range: approximately -0.5 to +0.5
+        """
+        period_high = df["high"].rolling(period).max()
+        period_low = df["low"].rolling(period).min()
+        midpoint = (period_high + period_low) / 2
+        range_size = period_high - period_low
+
+        # Avoid division by zero
+        distance = np.where(
+            range_size > 0,
+            (df["close"] - midpoint) / range_size,
+            0
+        )
+        return distance

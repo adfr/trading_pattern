@@ -34,6 +34,9 @@ Market Context:
 Additional context:
 {additional_context}
 
+AVAILABLE INDICATORS (you MUST use only these):
+{available_indicators}
+
 Generate a trading pattern in the following JSON format:
 {{
     "name": "pattern_name_snake_case",

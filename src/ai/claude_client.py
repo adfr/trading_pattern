@@ -97,6 +97,7 @@ class ClaudeClient:
         prompt: str,
         system_prompt: Optional[str] = None,
         temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> dict[str, Any]:
         """
         Generate a JSON response from Claude.
@@ -105,6 +106,7 @@ class ClaudeClient:
             prompt: User prompt
             system_prompt: System prompt (optional)
             temperature: Override temperature (optional)
+            max_tokens: Override max tokens (optional)
 
         Returns:
             Parsed JSON response
@@ -116,6 +118,7 @@ class ClaudeClient:
             prompt=prompt,
             system_prompt=system_prompt,
             temperature=temperature,
+            max_tokens=max_tokens,
         )
 
         # Extract JSON from response
