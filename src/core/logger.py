@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 _loggers: dict[str, logging.Logger] = {}
+_log_file: Optional[str] = None
 
 
 def setup_logger(
@@ -29,8 +30,33 @@ def setup_logger(
     Returns:
         Configured logger instance
     """
+    global _log_file
+
+    # Store log file path for future loggers
+    if log_file:
+        _log_file = log_file
+
+    # If logger already exists, update its handlers if needed
     if name in _loggers:
-        return _loggers[name]
+        logger = _loggers[name]
+        # Add file handler if it doesn't exist and we have a log file
+        if _log_file and not any(isinstance(h, RotatingFileHandler) for h in logger.handlers):
+            log_path = Path(_log_file)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+
+            file_handler = RotatingFileHandler(
+                _log_file,
+                maxBytes=max_size_mb * 1024 * 1024,
+                backupCount=backup_count,
+            )
+            file_handler.setLevel(logging.DEBUG)
+            file_format = logging.Formatter(
+                "%(asctime)s | %(levelname)-8s | %(name)s | %(funcName)s:%(lineno)d | %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S"
+            )
+            file_handler.setFormatter(file_format)
+            logger.addHandler(file_handler)
+        return logger
 
     logger = logging.getLogger(name)
     logger.setLevel(getattr(logging, level.upper(), logging.INFO))
@@ -47,12 +73,12 @@ def setup_logger(
     logger.addHandler(console_handler)
 
     # File handler if specified
-    if log_file:
-        log_path = Path(log_file)
+    if _log_file:
+        log_path = Path(_log_file)
         log_path.parent.mkdir(parents=True, exist_ok=True)
 
         file_handler = RotatingFileHandler(
-            log_file,
+            _log_file,
             maxBytes=max_size_mb * 1024 * 1024,
             backupCount=backup_count,
         )
@@ -72,4 +98,5 @@ def get_logger(name: str = "trading") -> logging.Logger:
     """Get an existing logger or create a new one with defaults."""
     if name in _loggers:
         return _loggers[name]
-    return setup_logger(name)
+    # Use the stored log file path if available
+    return setup_logger(name, log_file=_log_file)

@@ -259,6 +259,21 @@ class Database:
                     pattern.passed_backtest = backtest_results.get("passed", False)
                 session.commit()
 
+    def update_pattern_definition(
+        self,
+        pattern_id: str,
+        definition: dict[str, Any]
+    ) -> bool:
+        """Update pattern definition."""
+        with self.get_session() as session:
+            pattern = session.query(Pattern).filter(Pattern.id == pattern_id).first()
+            if pattern:
+                pattern.definition = json.dumps(json_serializable(definition))
+                session.commit()
+                logger.info(f"Updated pattern definition: {pattern_id}")
+                return True
+            return False
+
     def _pattern_to_dict(self, pattern: Pattern) -> dict[str, Any]:
         """Convert Pattern model to dictionary."""
         return {

@@ -238,31 +238,79 @@ class SignalGenerator:
         # Stop loss
         sl_config = exit_rules.get("stop_loss", {})
         sl_type = sl_config.get("type", "atr")
-        sl_value = float(sl_config.get("value", 2.0))
+        sl_value_raw = sl_config.get("value", 2.0)
 
-        if sl_type == "atr":
-            sl_distance = atr * sl_value
-        elif sl_type == "percent":
-            sl_distance = current_price * (sl_value / 100)
-        else:  # fixed
-            sl_distance = sl_value
+        # Handle dynamic period-based stop losses
+        if isinstance(sl_value_raw, str) and sl_value_raw.startswith("period_"):
+            # Parse period_low_10 or period_high_10
+            parts = sl_value_raw.split("_")
+            if len(parts) == 3:
+                period_type = parts[1]  # "low" or "high"
+                period_len = int(parts[2])
+
+                if period_type == "low":
+                    # Use the lowest low of the last N periods
+                    sl_price = df["low"].iloc[-period_len:].min()
+                    sl_distance = current_price - sl_price
+                elif period_type == "high":
+                    # Use the highest high of the last N periods
+                    sl_price = df["high"].iloc[-period_len:].max()
+                    sl_distance = sl_price - current_price
+                else:
+                    # Fallback to ATR-based
+                    sl_distance = atr * 2.0
+            else:
+                # Fallback to ATR-based
+                sl_distance = atr * 2.0
+        else:
+            sl_value = float(sl_value_raw)
+            if sl_type == "atr":
+                sl_distance = atr * sl_value
+            elif sl_type == "percent":
+                sl_distance = current_price * (sl_value / 100)
+            else:  # fixed
+                sl_distance = sl_value
 
         # Take profit
         tp_config = exit_rules.get("take_profit", {})
         tp_type = tp_config.get("type", "atr")
-        tp_value = float(tp_config.get("value", 3.0))
+        tp_value_raw = tp_config.get("value", 3.0)
 
-        if tp_type == "atr":
-            tp_distance = atr * tp_value
-        elif tp_type == "percent":
-            tp_distance = current_price * (tp_value / 100)
-        else:  # fixed
-            tp_distance = tp_value
+        # Handle dynamic period-based take profits
+        if isinstance(tp_value_raw, str) and tp_value_raw.startswith("period_"):
+            # Parse period_low_10 or period_high_10
+            parts = tp_value_raw.split("_")
+            if len(parts) == 3:
+                period_type = parts[1]  # "low" or "high"
+                period_len = int(parts[2])
+
+                if period_type == "low":
+                    # Use the lowest low of the last N periods
+                    tp_price = df["low"].iloc[-period_len:].min()
+                    tp_distance = current_price - tp_price
+                elif period_type == "high":
+                    # Use the highest high of the last N periods
+                    tp_price = df["high"].iloc[-period_len:].max()
+                    tp_distance = tp_price - current_price
+                else:
+                    # Fallback to ATR-based
+                    tp_distance = atr * 3.0
+            else:
+                # Fallback to ATR-based
+                tp_distance = atr * 3.0
+        else:
+            tp_value = float(tp_value_raw)
+            if tp_type == "atr":
+                tp_distance = atr * tp_value
+            elif tp_type == "percent":
+                tp_distance = current_price * (tp_value / 100)
+            else:  # fixed
+                tp_distance = tp_value
 
         # Debug logging (use debug level to reduce noise)
         logger.debug(f"Exit calc: ATR={atr:.4f}, price={current_price:.2f}, "
-                    f"SL={sl_type}:{sl_value} → dist={sl_distance:.4f}, "
-                    f"TP={tp_type}:{tp_value} → dist={tp_distance:.4f}")
+                    f"SL={sl_type}:{sl_value_raw} → dist={sl_distance:.4f}, "
+                    f"TP={tp_type}:{tp_value_raw} → dist={tp_distance:.4f}")
 
         # Apply direction
         if signal_type in (SignalType.LONG_ENTRY,):

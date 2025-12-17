@@ -85,3 +85,4 @@ htmlcov/
 
 # Jupyter
 .ipynb_checkpoints/
+data/cache/

@@ -174,6 +174,7 @@ def generate(
 @click.option("--start", type=click.DateTime(), help="Start date")
 @click.option("--end", type=click.DateTime(), help="End date")
 @click.option("--walk-forward", is_flag=True, help="Run walk-forward optimization")
+@click.option("--no-charts", is_flag=True, help="Skip chart generation")
 @click.pass_context
 def backtest(
     ctx: click.Context,
@@ -183,6 +184,7 @@ def backtest(
     start: Optional[datetime],
     end: Optional[datetime],
     walk_forward: bool,
+    no_charts: bool,
 ) -> None:
     """Backtest trading patterns using IBKR data.
 
@@ -241,10 +243,13 @@ def backtest(
     try:
         from .backtest.engine import BacktestEngine
         from .backtest.optimizer import WalkForwardOptimizer
+        from .backtest.charts import BacktestCharts
         from .data.historical import HistoricalDataManager
 
         backtest_engine = BacktestEngine(config, database)
         data_manager = HistoricalDataManager(config, ibkr_client=ibkr_client)
+        chart_generator = BacktestCharts() if not no_charts else None
+        chart_paths = []
 
         results_table = Table(title="Backtest Results")
         results_table.add_column("Pattern", style="cyan")
@@ -253,6 +258,8 @@ def backtest(
         results_table.add_column("PnL", justify="right")
         results_table.add_column("PnL/Trade", justify="right")
         results_table.add_column("Profit Factor", justify="right")
+        results_table.add_column("Sharpe", justify="right")
+        results_table.add_column("Avg Hold", justify="right")
         results_table.add_column("Max DD", justify="right")
         results_table.add_column("Result", justify="center")
 
@@ -290,6 +297,17 @@ def backtest(
                     metrics = result.metrics
                     passed = result.passed
 
+                # Generate chart if enabled and we have trades
+                if chart_generator and hasattr(result, "trades") and result.trades:
+                    chart_path = chart_generator.generate_trade_chart(
+                        data=df,
+                        trades=result.trades,
+                        pattern_name=pattern["name"],
+                        pattern_id=pattern["id"],
+                    )
+                    if chart_path:
+                        chart_paths.append(chart_path)
+
                 # Update pattern status
                 new_status = "backtested" if passed else "failed"
                 database.update_pattern_status(
@@ -303,6 +321,14 @@ def backtest(
                 total_pnl = metrics.gross_profit + metrics.gross_loss
                 pnl_per_trade = total_pnl / metrics.total_trades if metrics.total_trades > 0 else 0
                 pnl_color = "green" if total_pnl >= 0 else "red"
+
+                # Format average holding period
+                avg_hold_mins = metrics.avg_trade_duration
+                if avg_hold_mins >= 60:
+                    avg_hold_display = f"{avg_hold_mins/60:.1f}h"
+                else:
+                    avg_hold_display = f"{avg_hold_mins:.0f}m"
+
                 results_table.add_row(
                     pattern["name"][:30],
                     str(metrics.total_trades),
@@ -310,13 +336,15 @@ def backtest(
                     f"[{pnl_color}]${total_pnl:+,.0f}[/{pnl_color}]",
                     f"[{pnl_color}]${pnl_per_trade:+,.2f}[/{pnl_color}]",
                     f"{metrics.profit_factor:.2f}",
+                    f"{metrics.sharpe_ratio:.2f}",
+                    avg_hold_display,
                     f"{metrics.max_drawdown:.1%}",
                     "[green]PASS[/green]" if passed else "[red]FAIL[/red]",
                 )
             else:
                 results_table.add_row(
                     pattern["name"][:30],
-                    "0", "N/A", "N/A", "N/A", "N/A", "N/A",
+                    "0", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A",
                     "[red]FAIL[/red]",
                 )
 
@@ -329,6 +357,13 @@ def backtest(
         console.print()
         console.print(f"[green]✓ {loaded_count} pattern(s) kept in memory for live trading[/green]")
         console.print(f"[dim]Use 'patterns' command to view patterns in memory[/dim]")
+
+        # Show chart paths
+        if chart_paths:
+            console.print()
+            console.print(f"[cyan]Charts saved ({len(chart_paths)}):[/cyan]")
+            for path in chart_paths:
+                console.print(f"  [dim]{path}[/dim]")
 
     finally:
         if ibkr_client:

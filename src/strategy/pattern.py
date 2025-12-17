@@ -108,6 +108,18 @@ class PatternMatcher:
             "distance_from_period_mean": self._calc_distance_from_period_mean,
             "atr_normalized_range": self._calc_atr_normalized_range,
             "price_distance_from_range_midpoint": self._calc_price_distance_from_range_midpoint,
+            # Advanced indicators for VWAP and ORB strategies
+            "vwap": self._calc_vwap,
+            "vwap_deviation": self._calc_vwap_deviation,
+            "opening_range_high": self._calc_opening_range_high,
+            "opening_range_low": self._calc_opening_range_low,
+            "opening_range_mid": self._calc_opening_range_mid,
+            "distance_from_vwap_pct": self._calc_distance_from_vwap_pct,
+            # Regime indicators
+            "adx": self._calc_adx,
+            "plus_di": self._calc_plus_di,
+            "minus_di": self._calc_minus_di,
+            "trend_strength": self._calc_adx,  # Alias
         }
 
     def add_pattern(self, pattern: PatternDefinition) -> None:
@@ -230,7 +242,7 @@ class PatternMatcher:
         failed_conditions = []
 
         # Log sample check at bar 100 (disabled for clean logs)
-        log_sample = False  # (bar_idx == 100)
+        log_sample = False  # (bar_idx == 100 or bar_idx == 500 or bar_idx == 1000)
 
         logger.debug(f"Checking pattern '{pattern.name}' at bar {bar_idx}")
 
@@ -299,8 +311,14 @@ class PatternMatcher:
         value = condition.get("value")
         lookback = condition.get("lookback", 0)
 
-        # Get indicator value
-        left_value = self._get_indicator_value(df, indicator, bar_idx - lookback)
+        # For non-crossover operators, check the current completed bar
+        # bar_idx is the current bar that has just completed
+        # Entry will be at NEXT bar's open, so this is not look-ahead bias
+        # For crossovers, this is handled separately below
+        evaluation_bar = bar_idx - lookback
+
+        # Get indicator value from the evaluation bar
+        left_value = self._get_indicator_value(df, indicator, evaluation_bar)
 
         if left_value is None or np.isnan(left_value):
             msg = f"    Indicator '{indicator}' returned None/NaN at bar {bar_idx - lookback}"
@@ -309,7 +327,7 @@ class PatternMatcher:
                 logger.info(f"  Sample: {msg}")
             return False
 
-        # Get comparison value
+        # Get comparison value from the same evaluation bar
         if isinstance(value, str):
             # Handle special string values
             if value.lower() in ["true", "yes", "1"]:
@@ -318,12 +336,12 @@ class PatternMatcher:
                 right_value = 0.0
             else:
                 # Try to parse computed expressions
-                right_value = self._parse_computed_value(df, value, bar_idx - lookback)
+                right_value = self._parse_computed_value(df, value, evaluation_bar)
                 if right_value is None:
                     # Fall back to treating it as an indicator
-                    right_value = self._get_indicator_value(df, value, bar_idx - lookback)
+                    right_value = self._get_indicator_value(df, value, evaluation_bar)
                     if right_value is None or np.isnan(right_value):
-                        logger.debug(f"    Comparison indicator '{value}' returned None/NaN at bar {bar_idx - lookback}")
+                        logger.debug(f"    Comparison indicator '{value}' returned None/NaN at bar {evaluation_bar}")
                         return False
         else:
             right_value = float(value)
@@ -343,22 +361,38 @@ class PatternMatcher:
         elif operator == "==":
             result = abs(left_value - right_value) < 0.0001
         elif operator == "crosses_above":
-            prev_left = self._get_indicator_value(df, indicator, bar_idx - lookback - 1)
-            prev_right = self._get_indicator_value(df, value, bar_idx - lookback - 1) if isinstance(value, str) else right_value
-            if prev_left is None or prev_right is None:
-                logger.debug(f"    Cannot check crosses_above: prev values unavailable")
+            # For crossover detection, check if cross happened AT the current bar
+            # We check if crossover occurred from bar_idx-1 (previous) to bar_idx (current)
+            # Entry will be at NEXT bar's open, so no look-ahead bias
+            curr_left = self._get_indicator_value(df, indicator, bar_idx)
+            curr_right = self._get_indicator_value(df, value, bar_idx) if isinstance(value, str) else right_value
+            # Get previous bar values
+            prev_left = self._get_indicator_value(df, indicator, bar_idx - 1)
+            prev_right = self._get_indicator_value(df, value, bar_idx - 1) if isinstance(value, str) else right_value
+
+            if curr_left is None or curr_right is None or prev_left is None or prev_right is None:
+                logger.debug(f"    Cannot check crosses_above: values unavailable at bars {bar_idx-1} or {bar_idx}")
                 return False
-            result = prev_left <= prev_right and left_value > right_value
-            logger.debug(f"    {indicator}: prev={prev_left:.4f}, curr={left_value:.4f} crosses_above {value_str}? {result}")
+
+            result = prev_left <= prev_right and curr_left > curr_right
+            logger.debug(f"    {indicator}[{bar_idx-1}]={prev_left:.4f} -> [{bar_idx}]={curr_left:.4f} crosses_above {value}[{bar_idx-1}]={prev_right:.4f} -> [{bar_idx}]={curr_right:.4f}? {result}")
             return result
         elif operator == "crosses_below":
-            prev_left = self._get_indicator_value(df, indicator, bar_idx - lookback - 1)
-            prev_right = self._get_indicator_value(df, value, bar_idx - lookback - 1) if isinstance(value, str) else right_value
-            if prev_left is None or prev_right is None:
-                logger.debug(f"    Cannot check crosses_below: prev values unavailable")
+            # For crossover detection, check if cross happened AT the current bar
+            # We check if crossover occurred from bar_idx-1 (previous) to bar_idx (current)
+            # Entry will be at NEXT bar's open, so no look-ahead bias
+            curr_left = self._get_indicator_value(df, indicator, bar_idx)
+            curr_right = self._get_indicator_value(df, value, bar_idx) if isinstance(value, str) else right_value
+            # Get previous bar values
+            prev_left = self._get_indicator_value(df, indicator, bar_idx - 1)
+            prev_right = self._get_indicator_value(df, value, bar_idx - 1) if isinstance(value, str) else right_value
+
+            if curr_left is None or curr_right is None or prev_left is None or prev_right is None:
+                logger.debug(f"    Cannot check crosses_below: values unavailable at bars {bar_idx-1} or {bar_idx}")
                 return False
-            result = prev_left >= prev_right and left_value < right_value
-            logger.debug(f"    {indicator}: prev={prev_left:.4f}, curr={left_value:.4f} crosses_below {value_str}? {result}")
+
+            result = prev_left >= prev_right and curr_left < curr_right
+            logger.debug(f"    {indicator}[{bar_idx-1}]={prev_left:.4f} -> [{bar_idx}]={curr_left:.4f} crosses_below {value}[{bar_idx-1}]={prev_right:.4f} -> [{bar_idx}]={curr_right:.4f}? {result}")
             return result
 
         msg = f"    {indicator}={left_value:.4f} {operator} {value_str}? {result}"
@@ -729,3 +763,225 @@ class PatternMatcher:
             0
         )
         return distance
+
+    def _calc_vwap(self, df: pd.DataFrame, period: int = 1) -> np.ndarray:
+        """
+        Calculate VWAP (Volume Weighted Average Price).
+
+        Resets daily for intraday trading.
+        """
+        # Calculate typical price
+        typical_price = (df["high"] + df["low"] + df["close"]) / 3
+
+        # Check if we have a DatetimeIndex with dates
+        if hasattr(df.index, 'date'):
+            # Group by date for daily reset
+            result = np.zeros(len(df))
+            dates = df.index.date
+            unique_dates = np.unique(dates)
+
+            for date in unique_dates:
+                mask = dates == date
+                indices = np.where(mask)[0]
+
+                tp = typical_price.iloc[indices].values
+                vol = df["volume"].iloc[indices].values
+
+                # Cumulative VWAP for the day
+                cum_tp_vol = np.cumsum(tp * vol)
+                cum_vol = np.cumsum(vol)
+
+                # Avoid division by zero
+                daily_vwap = np.where(cum_vol > 0, cum_tp_vol / cum_vol, tp)
+                result[indices] = daily_vwap
+
+            return result
+        else:
+            # No date info, calculate rolling VWAP
+            cum_tp_vol = (typical_price * df["volume"]).cumsum()
+            cum_vol = df["volume"].cumsum()
+            return (cum_tp_vol / cum_vol).values
+
+    def _calc_vwap_deviation(self, df: pd.DataFrame, period: int = 1) -> np.ndarray:
+        """
+        Calculate standard deviation bands around VWAP.
+
+        Returns the standard deviation of price from VWAP.
+        """
+        vwap = self._calc_vwap(df, period)
+        typical_price = (df["high"] + df["low"] + df["close"]) / 3
+
+        # Calculate deviation from VWAP
+        deviation = typical_price - vwap
+
+        # Rolling std of deviations (20 periods)
+        std = pd.Series(deviation).rolling(20).std().values
+        return std
+
+    def _calc_distance_from_vwap_pct(self, df: pd.DataFrame, period: int = 1) -> np.ndarray:
+        """
+        Calculate percentage distance of close from VWAP.
+
+        Returns: (close - vwap) / vwap * 100
+        Positive = above VWAP, Negative = below VWAP
+        """
+        vwap = self._calc_vwap(df, period)
+        distance_pct = np.where(
+            vwap > 0,
+            (df["close"].values - vwap) / vwap * 100,
+            0
+        )
+        return distance_pct
+
+    def _calc_opening_range_high(self, df: pd.DataFrame, period: int = 2) -> np.ndarray:
+        """
+        Calculate Opening Range High.
+
+        period: number of bars to use for opening range (default 2 = first 30 min on 15-min bars)
+        """
+        result = np.full(len(df), np.nan)
+
+        if not hasattr(df.index, 'date'):
+            return result
+
+        dates = df.index.date
+        unique_dates = np.unique(dates)
+
+        for date in unique_dates:
+            mask = dates == date
+            indices = np.where(mask)[0]
+
+            if len(indices) >= period:
+                # Opening range high is the high of the first 'period' bars
+                or_high = df["high"].iloc[indices[:period]].max()
+                # Apply to all bars after the opening range
+                result[indices[period:]] = or_high
+
+        return result
+
+    def _calc_opening_range_low(self, df: pd.DataFrame, period: int = 2) -> np.ndarray:
+        """
+        Calculate Opening Range Low.
+
+        period: number of bars to use for opening range (default 2 = first 30 min on 15-min bars)
+        """
+        result = np.full(len(df), np.nan)
+
+        if not hasattr(df.index, 'date'):
+            return result
+
+        dates = df.index.date
+        unique_dates = np.unique(dates)
+
+        for date in unique_dates:
+            mask = dates == date
+            indices = np.where(mask)[0]
+
+            if len(indices) >= period:
+                # Opening range low is the low of the first 'period' bars
+                or_low = df["low"].iloc[indices[:period]].min()
+                # Apply to all bars after the opening range
+                result[indices[period:]] = or_low
+
+        return result
+
+    def _calc_opening_range_mid(self, df: pd.DataFrame, period: int = 2) -> np.ndarray:
+        """
+        Calculate Opening Range Midpoint.
+        """
+        or_high = self._calc_opening_range_high(df, period)
+        or_low = self._calc_opening_range_low(df, period)
+        return (or_high + or_low) / 2
+
+    def _calc_adx(self, df: pd.DataFrame, period: int = 14) -> np.ndarray:
+        """
+        Calculate Average Directional Index (ADX).
+
+        ADX measures trend strength regardless of direction:
+        - ADX < 20: Weak/no trend (ranging market) - favor mean reversion
+        - ADX 20-25: Trend emerging
+        - ADX 25-50: Strong trend - favor breakout/momentum
+        - ADX > 50: Very strong trend (rare, possible exhaustion)
+        """
+        high = df["high"]
+        low = df["low"]
+        close = df["close"]
+
+        # Calculate +DM and -DM
+        plus_dm = high.diff()
+        minus_dm = -low.diff()
+
+        plus_dm = plus_dm.where((plus_dm > minus_dm) & (plus_dm > 0), 0)
+        minus_dm = minus_dm.where((minus_dm > plus_dm) & (minus_dm > 0), 0)
+
+        # Calculate True Range
+        tr1 = high - low
+        tr2 = abs(high - close.shift(1))
+        tr3 = abs(low - close.shift(1))
+        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+
+        # Smooth with Wilder's method (EMA with alpha = 1/period)
+        atr = tr.ewm(alpha=1/period, adjust=False).mean()
+        plus_di = 100 * (plus_dm.ewm(alpha=1/period, adjust=False).mean() / atr)
+        minus_di = 100 * (minus_dm.ewm(alpha=1/period, adjust=False).mean() / atr)
+
+        # Calculate DX
+        dx = 100 * abs(plus_di - minus_di) / (plus_di + minus_di)
+        dx = dx.fillna(0)
+
+        # Calculate ADX (smoothed DX)
+        adx = dx.ewm(alpha=1/period, adjust=False).mean()
+
+        return adx.values
+
+    def _calc_plus_di(self, df: pd.DataFrame, period: int = 14) -> np.ndarray:
+        """
+        Calculate +DI (Plus Directional Indicator).
+
+        +DI measures upward trend strength.
+        +DI > -DI suggests uptrend.
+        """
+        high = df["high"]
+        low = df["low"]
+        close = df["close"]
+
+        plus_dm = high.diff()
+        minus_dm = -low.diff()
+
+        plus_dm = plus_dm.where((plus_dm > minus_dm) & (plus_dm > 0), 0)
+
+        tr1 = high - low
+        tr2 = abs(high - close.shift(1))
+        tr3 = abs(low - close.shift(1))
+        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+
+        atr = tr.ewm(alpha=1/period, adjust=False).mean()
+        plus_di = 100 * (plus_dm.ewm(alpha=1/period, adjust=False).mean() / atr)
+
+        return plus_di.values
+
+    def _calc_minus_di(self, df: pd.DataFrame, period: int = 14) -> np.ndarray:
+        """
+        Calculate -DI (Minus Directional Indicator).
+
+        -DI measures downward trend strength.
+        -DI > +DI suggests downtrend.
+        """
+        high = df["high"]
+        low = df["low"]
+        close = df["close"]
+
+        plus_dm = high.diff()
+        minus_dm = -low.diff()
+
+        minus_dm = minus_dm.where((minus_dm > plus_dm) & (minus_dm > 0), 0)
+
+        tr1 = high - low
+        tr2 = abs(high - close.shift(1))
+        tr3 = abs(low - close.shift(1))
+        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+
+        atr = tr.ewm(alpha=1/period, adjust=False).mean()
+        minus_di = 100 * (minus_dm.ewm(alpha=1/period, adjust=False).mean() / atr)
+
+        return minus_di.values

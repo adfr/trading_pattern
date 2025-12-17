@@ -209,26 +209,54 @@ class MetricsCalculator:
 
         return metrics
 
-    def _calculate_sharpe(self, returns: np.ndarray) -> float:
-        """Calculate Sharpe Ratio."""
+    def _calculate_sharpe(
+        self,
+        returns: np.ndarray,
+        periods_per_year: Optional[int] = None
+    ) -> float:
+        """
+        Calculate Sharpe Ratio.
+
+        Args:
+            returns: Array of returns (per-trade or per-period)
+            periods_per_year: Number of periods per year for annualization.
+                              If None, uses the number of returns as the period count
+                              (no annualization, just raw Sharpe).
+        """
         if len(returns) < 2:
             return 0.0
 
-        excess_returns = returns - (self.risk_free_rate / self.trading_days)
-        std = np.std(excess_returns, ddof=1)
+        mean_return = np.mean(returns)
+        std = np.std(returns, ddof=1)
 
         if std == 0:
             return 0.0
 
-        sharpe = np.mean(excess_returns) / std * np.sqrt(self.trading_days)
+        # Raw Sharpe (mean / std) without annualization
+        # This gives a more intuitive measure for trade-based returns
+        sharpe = mean_return / std
+
+        # Only annualize if we have a meaningful period count
+        if periods_per_year is not None and periods_per_year > 0:
+            sharpe = sharpe * np.sqrt(periods_per_year)
+
         return float(sharpe) if not np.isnan(sharpe) else 0.0
 
-    def _calculate_sortino(self, returns: np.ndarray) -> float:
-        """Calculate Sortino Ratio (penalizes only downside volatility)."""
+    def _calculate_sortino(
+        self,
+        returns: np.ndarray,
+        periods_per_year: Optional[int] = None
+    ) -> float:
+        """
+        Calculate Sortino Ratio (penalizes only downside volatility).
+
+        Args:
+            returns: Array of returns (per-trade or per-period)
+            periods_per_year: Number of periods per year for annualization.
+        """
         if len(returns) < 2:
             return 0.0
 
-        excess_returns = returns - (self.risk_free_rate / self.trading_days)
         downside_returns = returns[returns < 0]
 
         if len(downside_returns) < 2:
@@ -239,7 +267,13 @@ class MetricsCalculator:
         if downside_std == 0:
             return 0.0
 
-        sortino = np.mean(excess_returns) / downside_std * np.sqrt(self.trading_days)
+        mean_return = np.mean(returns)
+        sortino = mean_return / downside_std
+
+        # Only annualize if we have a meaningful period count
+        if periods_per_year is not None and periods_per_year > 0:
+            sortino = sortino * np.sqrt(periods_per_year)
+
         return float(sortino) if not np.isnan(sortino) else 0.0
 
     def _calculate_drawdowns(self, equity_curve: np.ndarray) -> tuple[float, float]:

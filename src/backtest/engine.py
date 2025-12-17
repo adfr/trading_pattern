@@ -103,8 +103,10 @@ class BacktestEngine:
         # Pattern manager for persistent patterns
         self.pattern_manager = get_pattern_manager(database)
 
-        # Simulation parameters
-        self.initial_capital = 100000
+        # Simulation parameters (realistic futures-like setup)
+        self.initial_capital = 50000  # $50,000 base capital
+        self.leverage = 20  # 20x leverage (like futures)
+        self.effective_capital = self.initial_capital * self.leverage  # $1,000,000 buying power
         # IBKR commission: Fixed $1.10 per trade (not percentage-based)
         self.commission_fixed = 1.10  # $1.10 per trade for IBKR
         self.slippage = 0.0001  # 0.01% slippage (1 cent per $100, realistic for liquid stocks)
@@ -148,8 +150,22 @@ class BacktestEngine:
         if data.empty:
             return self._create_empty_result(pattern)
 
+        # CRITICAL: Clear existing patterns from singleton PatternManager
+        # to ensure we only test the current pattern
+        pattern_id = pattern.get("id")
+        for existing_id in list(self.pattern_manager.pattern_matcher._patterns.keys()):
+            if existing_id != pattern_id:
+                self.pattern_manager.remove_pattern(existing_id)
+
+        # Extract the pattern definition from the database row
+        # Database returns {id, name, definition: {...}, ...} but we need the definition dict
+        pattern_to_add = pattern.get("definition", pattern)
+        if not pattern_to_add.get("id"):
+            # If definition doesn't have ID, copy it from the database row
+            pattern_to_add["id"] = pattern["id"]
+
         # Add pattern to manager (keeps it in memory after backtest)
-        pattern_def = self.pattern_manager.add_pattern(pattern)
+        pattern_def = self.pattern_manager.add_pattern(pattern_to_add)
         signal_generator = SignalGenerator(self.pattern_manager.pattern_matcher)
 
         # Publish start event
@@ -230,13 +246,12 @@ class BacktestEngine:
         self._trade_count = []  # Track trade count for logging
         self._cumulative_pnl = 0  # Track cumulative P&L
 
-        logger.info(f"=== BACKTEST START: {pattern.name} | Capital: ${self.initial_capital:,.0f} ===")
+        logger.info(f"=== BACKTEST START: {pattern.name} | Capital: ${self.initial_capital:,.0f} | Leverage: {self.leverage}x | Buying Power: ${self.effective_capital:,.0f} ===")
 
         # Iterate through data
         for i in range(50, len(data)):  # Start after warmup period
             current_data = data.iloc[:i+1]
             current_bar = data.iloc[i]
-            current_price = current_bar["close"]
             current_time = data.index[i]
 
             # Check exit conditions if in position
@@ -261,6 +276,8 @@ class BacktestEngine:
                     position = None
 
             # Check for new entry signals if flat
+            # CRITICAL: We check patterns based on completed bars up to i (inclusive),
+            # then enter on OPEN of bar i+1 (next bar) to avoid look-ahead bias
             if position is None:
                 signals = signal_generator.generate_signals(
                     symbol=pattern.metadata.get("symbol", ""),
@@ -270,21 +287,29 @@ class BacktestEngine:
 
                 for signal in signals:
                     if signal.is_entry and signal.confidence >= self.config.patterns.min_confidence:
-                        # Execute entry
-                        position = self._execute_entry(
-                            signal=signal,
-                            entry_price=current_price,
-                            entry_time=current_time,
-                            entry_bar_idx=i,
-                            capital=capital,
-                        )
-                        self._trade_count.append(1)  # Track trade count
+                        # Execute entry at OPEN of NEXT bar (i+1)
+                        # Signal was detected based on completed bar i
+                        # Need to wait for next iteration to get the actual entry
+                        # Store signal for next bar
+                        if i + 1 < len(data):
+                            next_bar = data.iloc[i + 1]
+                            next_time = data.index[i + 1]
+                            entry_price = next_bar["open"]
+                            position = self._execute_entry(
+                                signal=signal,
+                                entry_price=entry_price,
+                                entry_time=next_time,
+                                entry_bar_idx=i + 1,
+                                capital=capital,
+                            )
+                            self._trade_count.append(1)  # Track trade count
                         break  # Only one position at a time
 
             # Update equity curve
             if position:
-                # Mark to market
-                unrealized_pnl = self._calculate_unrealized_pnl(position, current_price)
+                # Mark to market using current bar's close
+                current_close = current_bar["close"]
+                unrealized_pnl = self._calculate_unrealized_pnl(position, current_close)
                 equity_values.append(capital + unrealized_pnl)
             else:
                 equity_values.append(capital)
@@ -345,8 +370,9 @@ class BacktestEngine:
         else:
             adjusted_take_profit = None
 
-        # Fixed position size of 100 shares
-        size = 100
+        # Position size: use full leveraged capital per trade
+        # With $10,000 base and 50x leverage = $500,000 buying power
+        size = int(self.effective_capital / entry_price)
 
         # Apply commission (fixed $1.10 per trade for IBKR)
         commission = self.commission_fixed

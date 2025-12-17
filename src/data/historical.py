@@ -85,7 +85,7 @@ class HistoricalDataManager:
         if end_date is None:
             end_date = datetime.now()
         if start_date is None:
-            start_date = end_date - timedelta(days=30)
+            start_date = end_date - timedelta(days=730)  # 2 years
 
         cache_key = f"{symbol}_{timeframe}_{start_date.date()}_{end_date.date()}"
 
